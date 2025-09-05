@@ -19,6 +19,7 @@ package raft
 
 import (
 	//	"bytes"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -27,7 +28,6 @@ import (
 	//	"6.5840/labgob"
 	"6.5840/labrpc"
 )
-
 
 // as each Raft peer becomes aware that successive log entries are
 // committed, the peer should send an ApplyMsg to the service (or
@@ -50,6 +50,22 @@ type ApplyMsg struct {
 	SnapshotIndex int
 }
 
+const (
+	Follower = iota
+	Candidate
+	Leader
+)
+
+const (
+	HeartBeatTimeOut = 101
+	ElectTimeOutBase = 450
+)
+
+type Entry struct {
+	Term int
+	Cmd interface{}
+}
+
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -62,6 +78,35 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 
+	currentTerm int
+	votedFor    int
+	log         []Entry
+
+	commitIndex int
+	lastApplied int
+	nextIndex   []int
+	matchIndex  []int
+
+	timeStamp   time.Time
+	role        int
+
+	muVote      sync.Mutex
+	voteCount   int
+
+}
+
+type AppendEntriesArgs struct {
+	Term          int
+	LeaderId      int
+	PreLogIndex   int
+	PreLogTerm    int
+	Entries       []Entry
+	LeaderCommit  int
+}
+
+type AppendEntriesReply struct {
+	Term          int
+	Success       bool
 }
 
 // return currentTerm and whether this server
@@ -128,18 +173,151 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
+	Term            int
+	CandidateId     int
+	LastLogIndex    int
+	LastLogTerm     int       
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (2A).
+	Term            int
+	VoteGranted     bool
 }
 
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
+	rf.mu.Lock()
+
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		reply.VoteGranted = false
+		DPrintf("server %v 拒绝向 server %v投票: 旧的term: %v,\n\targs= %+v\n", rf.me, args.CandidateId, args.Term, args)
+		return
+	}
+
+	if args.Term > rf.currentTerm {
+		rf.votedFor = -1
+	}
+
+	if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+		if args.Term > rf.currentTerm || (args.LastLogIndex >= len(rf.log) - 1 && args.LastLogTerm >= rf.log[len(rf.log) - 1].Term){
+			rf.currentTerm = args.Term
+			reply.Term = rf.currentTerm
+			rf.votedFor = args.CandidateId
+			rf.role = Follower
+			rf.timeStamp = time.Now()
+			rf.mu.Unlock()
+			reply.VoteGranted = true
+			DPrintf("server %v 同意向 server %v投票\n\targs= %+v\n", rf.me, args.CandidateId, args)
+			return
+		}
+	}else{
+		DPrintf("server %v 拒绝向 server %v投票: 已投票\n\targs= %+v\n", rf.me, args.CandidateId, args)
+	}
+	reply.Term = rf.currentTerm
+	rf.mu.Unlock()
+	reply.VoteGranted = false
 }
+
+func (rf* Raft) SendHeartBeats(){
+	DPrintf("server %v 开始发送心跳\n", rf.me)
+
+	for !rf.killed() {
+		rf.mu.Lock()
+		if rf.role != Leader {
+			rf.mu.Unlock()
+			return
+		}
+
+		args := &AppendEntriesArgs {
+			Term:         rf.currentTerm,
+			LeaderId:     rf.me,
+			PreLogIndex:  0,
+			PreLogTerm:   0,
+			Entries:      nil,
+			LeaderCommit: rf.commitIndex,
+		}
+		rf.mu.Unlock()
+
+		for i := 0; i < len(rf.peers); i++ {
+			if i == rf.me {
+				continue
+			}
+			go rf.handleHeartBeat(i, args)
+		}
+		time.Sleep(time.Duration(HeartBeatTimeOut) * time.Microsecond)
+	}
+}
+
+func (rf* Raft)sendAppendEntries(serverTo int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
+	ok := rf.peers[serverTo].Call("Raft.AppendEntries", args, reply)
+	return ok
+}
+
+func (rf *Raft) handleHeartBeat(serverTo int, args* AppendEntriesArgs){
+	reply := &AppendEntriesReply{}
+	sendArgs := *args
+	ok := rf.sendAppendEntries(serverTo, &sendArgs, reply)
+
+	if !ok {
+		return
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if sendArgs.Term != rf.currentTerm {
+		return
+	}
+	if reply.Term > rf.currentTerm {
+		DPrintf("server %v 旧的leader收到了心跳函数中更新的term: %v, 转化为Follower\n", rf.me, reply.Term)
+		rf.currentTerm = reply.Term
+		rf.votedFor = -1
+		rf.role = Follower
+	}
+}
+
+func (rf* Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply){
+	rf.mu.Lock()
+
+	if args.Term < rf.currentTerm{
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		reply.Success = false
+		return 
+	}
+	rf.timeStamp = time.Now()
+
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+		rf.role = Follower
+	}
+
+	if args.Entries == nil {
+		DPrintf("server %v 接收到 leader &%v 的心跳\n", rf.me, args.LeaderId)
+	}
+
+	if args.Entries != nil && (args.PreLogIndex >= len(rf.log) || rf.log[args.PreLogIndex].Term != args.PreLogTerm){
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		reply.Success = false
+		return
+	}
+
+	reply.Success = true
+	reply.Term = rf.currentTerm
+
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = int (math.Min(float64(args.LeaderCommit), float64(len(rf.log) - 1)))
+	}
+	rf.mu.Unlock()
+}
+
 
 // example code to send a RequestVote RPC to a server.
 // server is the index of the target server in rf.peers[].
@@ -217,18 +395,111 @@ func (rf *Raft) killed() bool {
 }
 
 func (rf *Raft) ticker() {
+	rd := rand.New(rand.NewSource(int64(rf.me)))
 	for rf.killed() == false {
 
 		// Your code here (2A)
 		// Check if a leader election should be started.
+		rdTimeOut := GetRandomElectTimeOut(rd)
+		rf.mu.Lock()
 
+		if rf.role != Leader && time.Since(rf.timeStamp) > time.Duration(rdTimeOut) * time.Millisecond {
+			go rf.Elect()
+		}
 
+		rf.mu.Unlock()
+		
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
+
+func (rf* Raft) Elect(){
+	rf.mu.Lock()
+
+	rf.currentTerm += 1
+	rf.role = Candidate
+	rf.votedFor = rf.me
+	rf.voteCount = 1
+	rf.timeStamp = time.Now()
+
+	args := &RequestVoteArgs{
+		Term:         rf.currentTerm,
+		CandidateId:  rf.me,
+		// LastLogIndex: len(rf.log) - 1,
+		// LastLogTerm:  rf.log[len(rf.log) - 1].Term,
+	}
+
+	if len(rf.log) == 0 {
+		args.LastLogIndex = -1
+		args.LastLogTerm = 0
+	} else {
+		args.LastLogIndex = len(rf.log) - 1
+		args.LastLogTerm = rf.log[len(rf.log) - 1].Term
+	}
+
+	rf.mu.Unlock()
+
+	for i := 0; i < len(rf.peers); i++ {
+		if i == rf.me{
+			continue
+		}
+		go rf.collectVote(i, args)
+	}
+}
+
+func (rf *Raft) collectVote(serverTo int, args *RequestVoteArgs){
+	voteAnswer := rf.GetVoteAnswer(serverTo, args)
+	if !voteAnswer {
+		return
+	}
+	rf.muVote.Lock()
+	if rf.voteCount > len(rf.peers) / 2 {
+		rf.muVote.Unlock()
+		return
+	}
+
+	rf.voteCount += 1
+	if rf.voteCount > len(rf.peers) / 2 {
+		rf.mu.Lock()
+		if(rf.role == Follower) {             // 在选举期间收到更高任期的rpc，由candidate转为follower
+			rf.mu.Unlock()
+			rf.muVote.Unlock()
+			return
+		}
+		rf.role = Leader
+		rf.mu.Unlock()
+		go rf.SendHeartBeats()
+	}
+	rf.muVote.Unlock()
+}
+
+func (rf* Raft) GetVoteAnswer(server int, args *RequestVoteArgs) bool {
+	sendArgs := *args
+	reply := RequestVoteReply {}
+	ok := rf.sendRequestVote(server, &sendArgs, &reply)
+	if !ok {
+		return false
+	}
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if sendArgs.Term != rf.currentTerm {
+		return false
+	}
+
+	if(reply.Term > rf.currentTerm) {
+		rf.currentTerm = reply.Term
+		rf.votedFor = -1
+		rf.role = Follower
+	}
+	return reply.VoteGranted
+}
+
+
 
 // the service or tester wants to create a Raft server. the ports
 // of all the Raft servers (including this one) are in peers[]. this
