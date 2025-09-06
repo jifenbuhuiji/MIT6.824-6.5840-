@@ -67,6 +67,7 @@ const (
 	ElectTimeOutBase = 500
 
 	ElectTimeOutCheckInterval = time.Duration(300) * time.Millisecond // 检查是否超时的间隔
+	commitCheckTimeInterval = time.Duration(100) * time.Microsecond
 )
 
 // A Go object implementing a single Raft peer.
@@ -89,6 +90,7 @@ type Raft struct {
 	lastApplied int
 	nextIndex   []int
 	matchIndex  []int
+	applyCh     chan ApplyMsg
 
 	// 以下不是Figure 2中的field
 	timeStamp time.Time // 记录收到消息的时间(心跳或append)
@@ -170,13 +172,18 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // term. the third return value is true if this server believes it is
 // the leader.
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
 
 	// Your code here (2B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.role != Leader {
+		return -1, -1, false
+	}
 
-	return index, term, isLeader
+	newEntries := &Entry{Term :rf.currentTerm, Cmd:command}
+	rf.log = append(rf.log, *newEntries)
+
+	return len(rf.log) - 1, rf.currentTerm, true 
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -342,6 +349,10 @@ func (rf *Raft) collectVote(serverTo int, args *RequestVoteArgs) {
 			return
 		}
 		rf.role = Leader
+		for i := 0; i < len(rf.peers); i++ {
+			rf.nextIndex[i] = len(rf.log)
+			rf.matchIndex[i] = 0
+		}
 		rf.mu.Unlock()
 		go rf.SendHeartBeats()
 	}
@@ -393,6 +404,23 @@ type AppendEntriesReply struct {
 	Success bool // true if follower contained entry matching prevLogIndex and prevLogTerm
 }
 
+func (rf* Raft) commitChecker() {
+	for !rf.killed(){
+		rf.mu.Lock()
+		for rf.commitIndex > rf.lastApplied {
+			rf.lastApplied += 1
+			msg := &ApplyMsg{
+				CommandValid: true,
+				Command: rf.log[rf.lastApplied].Cmd,
+				CommandIndex: rf.lastApplied, 
+			}
+			rf.applyCh <- *msg
+		}
+		rf.mu.Unlock()
+		time.Sleep(commitCheckTimeInterval)
+	}
+}
+
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	// Your code here (2A, 2B).
 	// 新leader发送的第一个消息
@@ -422,12 +450,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if args.Entries == nil {
 		// 心跳函数
 		DPrintf("server %v 接收到 leader &%v 的心跳\n", rf.me, args.LeaderId)
+	} else {
+		DPrintf("server %v 收到 leader %v 的的AppendEntries: %+v \n", rf.me, args.LeaderId, args)
 	}
 	if args.Entries != nil &&
 		(args.PrevLogIndex >= len(rf.log) || rf.log[args.PrevLogIndex].Term != args.PrevLogTerm) {
 		// 校验PrevLogIndex和PrevLogTerm不合法
 		// 2. Reply false if log doesn’t contain an entry at prevLogIndex whose term matches prevLogTerm (§5.3)
-
+		DPrintf("server %v 检查到心跳中参数不合法:\n\t args.PrevLogIndex=%v, args.PrevLogTerm=%v, \n\tlen(self.log)=%v, self最后一个位置term为:%v\n", rf.me, args.PrevLogIndex, args.PrevLogTerm, len(rf.log), rf.log[len(rf.log)-1].Term)
 		reply.Term = rf.currentTerm
 		rf.mu.Unlock()
 		reply.Success = false
@@ -436,8 +466,17 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	// 3. If an existing entry conflicts with a new one (same index
 	// but different terms), delete the existing entry and all that
 	// follow it (§5.3)
+	if args.Entries != nil && len(rf.log) - 1 > args.PrevLogIndex && rf.log[args.PrevLogIndex + 1].Term != args.Entries[0].Term {
+		DPrintf("server %v 的log与args发生冲突, 进行移除\n", rf.me)
+		rf.log = rf.log[:args.PrevLogIndex + 1]
+	}
 	// 4. Append any new entries not already in the log
 	// TODO: 补充apeend的业务
+	rf.log = append(rf.log, args.Entries...)
+
+	if len(args.Entries) != 0 {
+		DPrintf("server %v 成功进行apeend\n", rf.me)
+	}
 
 	reply.Success = true
 	reply.Term = rf.currentTerm
@@ -454,7 +493,7 @@ func (rf *Raft) sendAppendEntries(serverTo int, args *AppendEntriesArgs, reply *
 	return ok
 }
 
-func (rf *Raft) handleHeartBeat(serverTo int, args *AppendEntriesArgs) {
+func (rf *Raft) handleAppendEntries(serverTo int, args *AppendEntriesArgs) {
 	reply := &AppendEntriesReply{}
 	sendArgs := *args // 复制一份args结构体, (可能有未知的错误)
 	ok := rf.sendAppendEntries(serverTo, &sendArgs, reply)
@@ -464,9 +503,34 @@ func (rf *Raft) handleHeartBeat(serverTo int, args *AppendEntriesArgs) {
 	}
 
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
 	if sendArgs.Term != rf.currentTerm {
 		// 函数调用间隙值变了
+		rf.mu.Unlock()
+		return
+	}
+
+	if reply.Success {
+		rf.matchIndex[serverTo] = args.PrevLogIndex + len(args.Entries)
+		rf.nextIndex[serverTo] = rf.matchIndex[serverTo] + 1
+
+		N := len(rf.log) - 1
+		for N > rf.commitIndex{
+			count := 1
+			for i := 0; i < len(rf.peers); i++ {
+				if i == rf.me {
+					continue
+				}
+				if rf.matchIndex[i] >= N && rf.currentTerm == rf.log[N].Term {
+					count += 1;
+				}
+			} 
+			if count > len(rf.peers) / 2 {
+				rf.commitIndex = N
+				break;
+			}
+			N -= 1
+		}
+		rf.mu.Unlock()
 		return
 	}
 
@@ -475,6 +539,15 @@ func (rf *Raft) handleHeartBeat(serverTo int, args *AppendEntriesArgs) {
 		rf.currentTerm = reply.Term
 		rf.votedFor = -1
 		rf.role = Follower
+		rf.timeStamp = time.Now()
+		rf.mu.Unlock()
+		return
+	}
+
+	if rf.currentTerm == reply.Term && rf.role == Leader {
+		rf.nextIndex[serverTo] -=1
+		rf.mu.Unlock()
+		return
 	}
 }
 
@@ -489,20 +562,26 @@ func (rf *Raft) SendHeartBeats() {
 			// 不是leader则终止心跳的发送
 			return
 		}
-		args := &AppendEntriesArgs{
-			Term:         rf.currentTerm,
-			LeaderId:     rf.me,
-			PrevLogIndex: 0,
-			PrevLogTerm:  0,
-			Entries:      nil,
-			LeaderCommit: rf.commitIndex,
-		}
-		rf.mu.Unlock()
 
 		for i := 0; i < len(rf.peers) && i != rf.me; i++ {
-			go rf.handleHeartBeat(i, args)
+			if i == rf.me {
+				continue
+			}
+			args := &AppendEntriesArgs{
+				Term:          rf.currentTerm,
+				LeaderId:      rf.me,
+				PrevLogIndex:  rf.nextIndex[i] - 1,
+				PrevLogTerm:   rf.log[rf.nextIndex[i] - 1].Term,
+				LeaderCommit:  rf.commitIndex,
+			}
+			if len(rf.log) - 1 >= rf.nextIndex[i]{
+				args.Entries = rf.log[rf.nextIndex[i]:]
+			} else {
+				args.Entries = make([]Entry, 0)
+			}
+			go rf.handleAppendEntries(i, args)
 		}
-
+		rf.mu.Unlock()
 		time.Sleep(time.Duration(HeartBeatTimeOut) * time.Millisecond)
 	}
 }
@@ -556,6 +635,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+
+	go rf.commitChecker()
 
 	return rf
 }
